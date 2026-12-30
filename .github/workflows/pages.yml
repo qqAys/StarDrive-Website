@@ -1,0 +1,70 @@
+name: Website
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      SITE_URL: ${{ vars.SITE_URL || 'https://qqays.github.io/StarDrive-Website/' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Verify pinned upstream documentation
+        run: |
+          revision=$(node --input-type=module -e "import {revision} from './upstream.mjs'; console.log(revision)")
+          git init --quiet "$RUNNER_TEMP/source"
+          git -C "$RUNNER_TEMP/source" fetch --depth 1 https://github.com/qqAys/StarDrive.git "$revision"
+          STARDRIVE_SRC="$RUNNER_TEMP/source" npm run sync -- --check
+      - run: npm run build
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npm test
+      - name: Test published paths, search, themes and accessibility
+        run: |
+          base=$(node -p 'new URL(process.env.SITE_URL).pathname')
+          root="$RUNNER_TEMP/http"
+          target="$root${base%/}"
+          mkdir -p "$(dirname "$target")"
+          ln -s "$PWD/site/.vitepress/dist" "$target"
+          python3 -m http.server 4199 --bind 127.0.0.1 -d "$root" > "$RUNNER_TEMP/server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          export TEST_URL="http://127.0.0.1:4199${base%/}/"
+          curl -fsS --retry 5 --retry-connrefused "$TEST_URL" -o /dev/null
+          npm run browser
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: site/.vitepress/dist
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
